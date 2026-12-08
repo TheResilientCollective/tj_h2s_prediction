@@ -88,18 +88,20 @@ def post_to_slack(webhook_url: str, blocks: list[dict[str, Any]]) -> None:
             raise RuntimeError(f"Slack webhook returned {resp.status}")
 
 
+def fetch_blocks() -> list[dict[str, Any]]:
+    weekly = _fetch(f"{ACCURACY_URL}/rolling/7d/scorecard.json")
+    monthly = _fetch(f"{ACCURACY_URL}/rolling/30d/scorecard.json")
+    return build_blocks(weekly, monthly)
+
+
 def main() -> None:
+    """Standalone CLI path; Dagster posts through SlackAlertResource instead."""
     logging.basicConfig(level=logging.INFO)
     webhook = os.environ.get("SLACK_WEBHOOK_URL")
     if not webhook:
         raise SystemExit("SLACK_WEBHOOK_URL is not set")
-
-    weekly = _fetch(f"{ACCURACY_URL}/rolling/7d/scorecard.json")
-    monthly = _fetch(f"{ACCURACY_URL}/rolling/30d/scorecard.json")
-    blocks = build_blocks(weekly, monthly)
-    post_to_slack(webhook, blocks)
-    log.info("posted weekly scorecard: %s → %s",
-             weekly.get("period_start"), weekly.get("period_end"))
+    post_to_slack(webhook, fetch_blocks())
+    log.info("posted weekly scorecard")
 
 
 if __name__ == "__main__":

@@ -41,6 +41,7 @@ import dagster as dg
 from dagster import AssetExecutionContext
 
 from h2s.resources.minio import S3Resource
+from h2s.resources.slack import SlackAlertResource
 
 # ---------------------------------------------------------------------------
 # S3 layout
@@ -672,16 +673,18 @@ def monthly_accuracy_report_html(context: AssetExecutionContext) -> dict[str, An
 
 @dg.asset(
     group_name="accuracy_reporting",
-    description="Post the weekly H2S accuracy scorecard to Slack. Requires "
-                "SLACK_WEBHOOK_URL in the environment.",
+    description="Post the weekly H2S accuracy scorecard to Slack.",
     deps=[rolling_accuracy_scorecards],
 )
-def weekly_scorecard_post(context: AssetExecutionContext) -> dict[str, Any]:
+def weekly_scorecard_post(
+    context: AssetExecutionContext, slack: SlackAlertResource
+) -> dict[str, Any]:
     from h2s.reporting import weekly_scorecard  # local import — avoid at import time
 
-    if "SLACK_WEBHOOK_URL" not in os.environ:
-        raise dg.Failure("SLACK_WEBHOOK_URL is not set")
-    weekly_scorecard.main()
+    blocks = weekly_scorecard.fetch_blocks()
+    slack.get_client().chat_postMessage(
+        channel=slack.channel, text="Weekly H2S accuracy scorecard", blocks=blocks
+    )
     return {"posted_at": _now_iso()}
 
 

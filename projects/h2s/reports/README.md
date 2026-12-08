@@ -41,5 +41,5 @@ SLACK_WEBHOOK_URL=https://hooks.slack.com/services/... \
     python -m h2s.reporting.weekly_scorecard
 ```
 
-In production, the `weekly_scorecard_post` Dagster asset wraps the module
-and is fired by a weekly schedule.
+In production, the `weekly_scorecard_post` Dagster asset reuses the block builder,
+posts via `SlackAlertResource` (bot token), and is fired by a weekly schedule.
