@@ -80,6 +80,13 @@ from h2s.dispersion.gaussian import (
     apply_emission_scale,
     run_forward_model_gridded_from_Q_field,
 )
+from h2s.dispersion.alerting import (
+    SENSOR_PPB_CEILING,
+    forecast_peak_ppb,
+    forecast_start,
+    is_plausible,
+    select_alert_crossings,
+)
 from h2s.dispersion.visualizations import (
     generate_concentration_heatmap,
     generate_source_emission_map,
@@ -918,7 +925,9 @@ def gaussian_forward_forecast(
         f"{sum(raw_rates.values()) * emission_scale:.1f} g/s"
     )
 
-    start_time = fc_df["time"].min()
+    # fc_df holds the past 24 h AND the next 24 h; start at "now", not at
+    # fc_df["time"].min(), or the forecast is really yesterday's hindcast.
+    start_time = forecast_start(fc_df["time"], cadence_minutes=config.cadence_minutes)
     log.info(
         f"Running Gaussian forward: start={start_time}, hours={config.forecast_hours}, "
         f"cadence={config.cadence_minutes}min, geometry={use_geometry}"
@@ -1078,6 +1087,42 @@ def gaussian_forward_forecast(
 # Asset 5: gaussian_forward_forecast_detailed
 # ==============================================================================
 
+def _load_per_source_rates(s3, log) -> tuple[dict[str, float], str]:
+    """Per-source (16 candidate) emission rates, with zone-based fallbacks."""
+    # Load per-source emission rates
+    try:
+        rates_bytes = s3.getFile(EMISSION_RATES_PATH)
+        rates_data = json.loads(rates_bytes)
+        emission_rates_per_source = rates_data.get("emission_rates_per_source_g_s", {})
+        rates_method = rates_data.get("method", "unknown")
+
+        if not emission_rates_per_source:
+            log.warning("No per-source rates in emission_rates.json — falling back to zone-based defaults")
+            # Distribute zone rates evenly across sources
+            zone_rates = rates_data.get("emission_rates_g_s", DISPERSION_DEFAULT_EMISSION_RATES_GS)
+            emission_rates_per_source = {}
+            for zone, sources in _ZONE_MAP.items():
+                zone_q = zone_rates.get(zone, 0.0)
+                per_source = zone_q / len(sources) if len(sources) > 0 else 0.0
+                for src in sources:
+                    emission_rates_per_source[src] = round(per_source, 2)
+
+        log.info(f"Using {len(emission_rates_per_source)} source emission rates (method={rates_method})")
+        top_5 = dict(sorted(emission_rates_per_source.items(), key=lambda x: -x[1])[:5])
+        log.info(f"Top 5 sources: {top_5}")
+    except Exception as e:
+        log.warning(f"Could not load emission rates ({e}) — distributing defaults across 16 sources")
+        rates_method = "calibrated_default"
+        emission_rates_per_source = {}
+        for zone, sources in _ZONE_MAP.items():
+            zone_q = DISPERSION_DEFAULT_EMISSION_RATES_GS[zone]
+            per_source = zone_q / len(sources) if len(sources) > 0 else 0.0
+            for src in sources:
+                emission_rates_per_source[src] = round(per_source, 2)
+
+    return emission_rates_per_source, rates_method
+
+
 @dg.asset(
     key_prefix="h2s",
     group_name="h2s_dispersion",
@@ -1144,36 +1189,7 @@ def gaussian_forward_forecast_detailed(
         emission_rates_per_source = {}  # unused when Q field is active
         rates_method = "channel_Q_field"
     else:
-        # Load per-source emission rates
-        try:
-            rates_bytes = s3.getFile(EMISSION_RATES_PATH)
-            rates_data = json.loads(rates_bytes)
-            emission_rates_per_source = rates_data.get("emission_rates_per_source_g_s", {})
-            rates_method = rates_data.get("method", "unknown")
-
-            if not emission_rates_per_source:
-                log.warning("No per-source rates in emission_rates.json — falling back to zone-based defaults")
-                # Distribute zone rates evenly across sources
-                zone_rates = rates_data.get("emission_rates_g_s", DISPERSION_DEFAULT_EMISSION_RATES_GS)
-                emission_rates_per_source = {}
-                for zone, sources in _ZONE_MAP.items():
-                    zone_q = zone_rates.get(zone, 0.0)
-                    per_source = zone_q / len(sources) if len(sources) > 0 else 0.0
-                    for src in sources:
-                        emission_rates_per_source[src] = round(per_source, 2)
-
-            log.info(f"Using {len(emission_rates_per_source)} source emission rates (method={rates_method})")
-            top_5 = dict(sorted(emission_rates_per_source.items(), key=lambda x: -x[1])[:5])
-            log.info(f"Top 5 sources: {top_5}")
-        except Exception as e:
-            log.warning(f"Could not load emission rates ({e}) — distributing defaults across 16 sources")
-            rates_method = "calibrated_default"
-            emission_rates_per_source = {}
-            for zone, sources in _ZONE_MAP.items():
-                zone_q = DISPERSION_DEFAULT_EMISSION_RATES_GS[zone]
-                per_source = zone_q / len(sources) if len(sources) > 0 else 0.0
-                for src in sources:
-                    emission_rates_per_source[src] = round(per_source, 2)
+        emission_rates_per_source, rates_method = _load_per_source_rates(s3, log)
 
     # Scale the event-calibrated rates down to the configured operating level
     # (same knob as the coarse forecast; see DISPERSION_EMISSION_SCALE).
@@ -1191,17 +1207,35 @@ def gaussian_forward_forecast_detailed(
         f"{raw_q_total * emission_scale:.1f} g/s"
     )
 
-    start_time = fc_df["time"].min()
+    # Start at "now": fc_df also carries the past 24 h (see coarse asset).
+    start_time = forecast_start(fc_df["time"], cadence_minutes=config.cadence_minutes)
     log.info(
         f"Running detailed Gaussian forward ({source_mode}): start={start_time}, "
         f"hours={config.forecast_hours}, cadence={config.cadence_minutes}min"
     )
+    q_field_rejected_peak = None
     if q_field_rows:
         result = run_forward_model_from_Q_field(
             fc_df, q_field_rows, start_time, config.forecast_hours,
             cadence_minutes=config.cadence_minutes,
         )
-    else:
+        q_peak = forecast_peak_ppb(json.loads(result.to_json()))
+        if not is_plausible(q_peak):
+            # A bad weekly calibration can push sensor values to millions of
+            # ppb. Don't publish or alert on it — fall back to the 16-source
+            # rates and say so in the run metadata.
+            log.error(
+                f"Channel Q field gives an implausible sensor peak of {q_peak:.0f} ppb "
+                f"(ceiling {SENSOR_PPB_CEILING:.0f} ppb). Falling back to 16-source rates; "
+                f"check the latest emissions calibration ({Q_FIELD_LATEST_PATH})."
+            )
+            q_field_rejected_peak = q_peak
+            q_field_rows = []
+            source_mode = "per_source_16_fallback"
+            emission_rates_per_source, rates_method = _load_per_source_rates(s3, log)
+            raw_rates = {k: float(v) for k, v in emission_rates_per_source.items()}
+            emission_rates_per_source = apply_emission_scale(emission_rates_per_source, emission_scale)
+    if not q_field_rows:
         result = run_forward_model_detailed(
             fc_df, emission_rates_per_source, start_time, config.forecast_hours,
             cadence_minutes=config.cadence_minutes,
@@ -1210,6 +1244,8 @@ def gaussian_forward_forecast_detailed(
     result.metadata["emission_scale"] = emission_scale
     result.metadata["emission_rates_raw_g_s"] = raw_rates
     result.metadata["rates_method"] = rates_method
+    if q_field_rejected_peak is not None:
+        result.metadata["q_field_rejected_peak_ppb"] = round(q_field_rejected_peak, 1)
 
     # Compute per-sensor peaks (ignoring NaN)
     peaks = {}
@@ -1416,47 +1452,24 @@ def dispersion_alert_check(
     watch_ppb    = ALERT_TIERS["watch"]["threshold"]
     critical_ppb = ALERT_TIERS["critical"]["threshold"]
     lookahead_hours = 6
-    alerts_triggered = []
 
-    # Derive the forecast start from either forecast's metadata so the lookahead
-    # cutoff works regardless of forecast cadence (hourly or 15-min).
-    start_time_str = (
-        next(iter(forecasts.values())).get("metadata", {}).get("start_time")
+    # The window is anchored on the wall clock, not on the forecast's own
+    # start_time: forecasts used to start 24 h in the past, which made the
+    # "next 6h" alert report yesterday's hours. Models with impossible values
+    # (above SENSOR_PPB_CEILING) are dropped instead of alerted on.
+    now = pd.Timestamp.utcnow()
+    alerts_triggered, rejected_models = select_alert_crossings(
+        forecasts, now=now, lookahead_hours=lookahead_hours,
+        watch_ppb=watch_ppb, critical_ppb=critical_ppb,
     )
-    if start_time_str:
-        forecast_start = pd.to_datetime(start_time_str, utc=True)
-    else:
-        forecast_start = pd.Timestamp.utcnow()
-    alert_cutoff = forecast_start + pd.Timedelta(hours=lookahead_hours)
-
-    # Merge both forecasts: for each (sensor, time) keep the max ppb across models
-    # key: (sensor_name, time_str) → {"predicted_ppb": float, "model": str}
-    merged: dict[tuple[str, str], dict] = {}
-    for label, forecast in forecasts.items():
-        for sensor_name, series in forecast.get("timeseries", {}).items():
-            for entry in series:
-                entry_time = pd.to_datetime(entry["time"], utc=True)
-                if entry_time > alert_cutoff:
-                    break
-                ppb = entry.get("predicted_ppb") or 0
-                key = (sensor_name, entry["time"])
-                if key not in merged or ppb > merged[key]["predicted_ppb"]:
-                    merged[key] = {"predicted_ppb": ppb, "model": label}
-
-    alerts_triggered = []
-    for (sensor_name, time_str), data in merged.items():
-        ppb   = data["predicted_ppb"]
-        model = data["model"]
-        if ppb >= critical_ppb:
-            alerts_triggered.append({"tier": "CRITICAL", "sensor": sensor_name,
-                                      "time": time_str, "predicted_ppb": ppb, "model": model})
-        elif ppb >= watch_ppb:
-            alerts_triggered.append({"tier": "WATCH", "sensor": sensor_name,
-                                      "time": time_str, "predicted_ppb": ppb, "model": model})
-
-    alerts_triggered.sort(key=lambda a: -a["predicted_ppb"])
+    for label, peak in rejected_models.items():
+        log.error(
+            f"Ignoring {label} forecast for alerting: peak {peak:.0f} ppb is above the "
+            f"{SENSOR_PPB_CEILING:.0f} ppb plausibility ceiling (model fault, not a hazard)."
+        )
+    forecasts_for_msg = {k: v for k, v in forecasts.items() if k not in rejected_models}
     log.info(f"Dispersion alert check: {len(alerts_triggered)} threshold crossings in next {lookahead_hours}h "
-             f"(models checked: {list(forecasts.keys())}, entries merged: {len(merged)})")
+             f"(models used: {list(forecasts_for_msg.keys())}, rejected: {list(rejected_models.keys())})")
 
     # Build public URLs for viz assets (same date_str used by forecast assets)
     date_str = pd.Timestamp.utcnow().strftime("%Y%m%d_%H")
@@ -1473,13 +1486,13 @@ def dispersion_alert_check(
     if alerts_triggered:
         max_tier = "CRITICAL" if any(a["tier"] == "CRITICAL" for a in alerts_triggered) else "WATCH"
         tier_label = ALERT_TIERS["critical"]["label"] if max_tier == "CRITICAL" else ALERT_TIERS["watch"]["label"]
-        emission_rates = next(iter(forecasts.values())).get("emission_rates_g_s", {})
+        emission_rates = next(iter(forecasts_for_msg.values())).get("emission_rates_g_s", {})
 
         lines = [
             f"• {a['sensor']}: {a['predicted_ppb']:.1f} ppb @ {a['time']} _({a['model']})_"
             for a in alerts_triggered[:5]
         ]
-        models_used = ", ".join(forecasts.keys())
+        models_used = ", ".join(forecasts_for_msg.keys())
 
         viz_lines = []
         for label in ("coarse", "detailed"):
@@ -1521,6 +1534,9 @@ def dispersion_alert_check(
         ),
         "lookahead_hours":  dg.MetadataValue.int(lookahead_hours),
         "models_checked":   dg.MetadataValue.text(", ".join(forecasts.keys())),
+        "models_rejected":  dg.MetadataValue.text(
+            ", ".join(f"{k} ({v:.0f} ppb)" for k, v in rejected_models.items()) or "none"
+        ),
         "slack_channel":    dg.MetadataValue.text(slack_channel_used),
     })
 
